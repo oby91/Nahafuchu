@@ -30,6 +30,14 @@ internal enum DisplayLanguage
     Hebrew
 }
 
+internal enum UpdateFrequency
+{
+    Daily,
+    Weekly,
+    Monthly,
+    EveryStartup
+}
+
 internal sealed class AppSettings
 {
     private static readonly string SettingsPath = Path.Combine(
@@ -42,6 +50,9 @@ internal sealed class AppSettings
         : DisplayLanguage.English;
     public bool IsEnabled { get; set; } = true;
     public bool StartWithWindows { get; set; }
+    public bool CheckForUpdates { get; set; }
+    public UpdateFrequency UpdateFrequency { get; set; } = UpdateFrequency.Weekly;
+    public DateTimeOffset? LastUpdateCheckUtc { get; set; }
     public bool IsHebrew => Language == DisplayLanguage.Hebrew;
 
     public static AppSettings Load()
@@ -49,8 +60,16 @@ internal sealed class AppSettings
         try
         {
             var settings = JsonSerializer.Deserialize<AppSettings>(File.ReadAllText(SettingsPath));
-            if (settings is not null && Enum.IsDefined(settings.Language))
+            if (settings is not null)
+            {
+                if (!Enum.IsDefined(settings.Language))
+                    settings.Language = CultureInfo.CurrentUICulture.TwoLetterISOLanguageName == "he"
+                        ? DisplayLanguage.Hebrew
+                        : DisplayLanguage.English;
+                if (!Enum.IsDefined(settings.UpdateFrequency))
+                    settings.UpdateFrequency = UpdateFrequency.Weekly;
                 return settings;
+            }
         }
         catch
         {
@@ -69,7 +88,10 @@ internal sealed class AppSettings
     {
         Language = Language,
         IsEnabled = IsEnabled,
-        StartWithWindows = StartWithWindows
+        StartWithWindows = StartWithWindows,
+        CheckForUpdates = CheckForUpdates,
+        UpdateFrequency = UpdateFrequency,
+        LastUpdateCheckUtc = LastUpdateCheckUtc
     };
 }
 
@@ -86,13 +108,14 @@ internal sealed class LayoutFixContext : ApplicationContext
     private readonly ToolStripMenuItem _exitItem;
     private AppSettings _settings;
     private bool _operationInProgress;
+    private bool _updatePromptOpen;
 
     public LayoutFixContext(AppSettings settings)
     {
         _settings = settings;
         try
         {
-            StartupRegistration.SetEnabled(_settings.StartWithWindows);
+            StartupRegistration.SetEnabled(ShouldStartWithWindows(_settings));
         }
         catch (Exception exception)
         {
@@ -126,6 +149,13 @@ internal sealed class LayoutFixContext : ApplicationContext
         _dispatcher.CreateControl();
         _keyboardHook = new KeyboardHook(() => _dispatcher.BeginInvoke(OnF10Pressed), () => _settings.IsEnabled);
         Diagnostics.Write("Nahafuchu started and keyboard hook installed.");
+        Application.Idle += StartInitialUpdateCheck;
+    }
+
+    private void StartInitialUpdateCheck(object? sender, EventArgs e)
+    {
+        Application.Idle -= StartInitialUpdateCheck;
+        _ = CheckForUpdatesIfDueAsync();
     }
 
     private void OnF10Pressed()
@@ -158,8 +188,19 @@ internal sealed class LayoutFixContext : ApplicationContext
 
             Diagnostics.Write($"F10 accepted: {focus.Description}; selection={focus.HasSelection}.");
 
-            if (!focus.HasSelection)
+            string? sourceText = null;
+            if (!focus.HasSelection && focus.RequiresSelectionProbe)
             {
+                sourceText = await ClipboardExchange.CopyFreshTextAsync(focus, maxAttempts: 15, reportTimeout: false);
+                if (!string.IsNullOrEmpty(sourceText))
+                    Diagnostics.Write("Detected an existing selection through guarded clipboard copy.");
+            }
+
+            if (!focus.HasSelection && string.IsNullOrEmpty(sourceText))
+            {
+                if (!focus.IsStillActive())
+                    return;
+
                 NativeInput.PressKey(Keys.Home);
                 NativeInput.PressChord(Keys.ShiftKey, Keys.End);
                 await Task.Delay(40);
@@ -171,15 +212,18 @@ internal sealed class LayoutFixContext : ApplicationContext
                 }
             }
 
-            var sourceText = focus.TryGetSelectedText();
-            if (!string.IsNullOrEmpty(sourceText))
+            if (string.IsNullOrEmpty(sourceText))
             {
-                Diagnostics.Write("Read selected text directly from the focused editor through UI Automation.");
-            }
-            else
-            {
-                Diagnostics.Write("UI Automation returned no selected text; trying guarded clipboard copy.");
-                sourceText = await ClipboardExchange.CopyFreshTextAsync(focus);
+                sourceText = focus.TryGetSelectedText();
+                if (!string.IsNullOrEmpty(sourceText))
+                {
+                    Diagnostics.Write("Read selected text directly from the focused editor through UI Automation.");
+                }
+                else
+                {
+                    Diagnostics.Write("UI Automation returned no selected text; trying guarded clipboard copy.");
+                    sourceText = await ClipboardExchange.CopyFreshTextAsync(focus);
+                }
             }
 
             if (string.IsNullOrEmpty(sourceText))
@@ -296,11 +340,13 @@ internal sealed class LayoutFixContext : ApplicationContext
         var updated = dialog.UpdatedSettings;
         try
         {
-            StartupRegistration.SetEnabled(updated.StartWithWindows);
+            StartupRegistration.SetEnabled(ShouldStartWithWindows(updated));
             updated.Save();
             _settings = updated;
             ApplyLanguage();
             Diagnostics.Write($"Settings saved: language={_settings.Language}, startWithWindows={_settings.StartWithWindows}.");
+            if (_settings.CheckForUpdates)
+                _ = CheckForUpdatesIfDueAsync(force: true);
         }
         catch (Exception exception)
         {
@@ -320,6 +366,9 @@ internal sealed class LayoutFixContext : ApplicationContext
         dialog.ShowDialog();
     }
 
+    private static bool ShouldStartWithWindows(AppSettings settings) =>
+        settings.StartWithWindows || (settings.CheckForUpdates && settings.UpdateFrequency == UpdateFrequency.EveryStartup);
+
     private void OpenHelp()
     {
         try
@@ -330,6 +379,68 @@ internal sealed class LayoutFixContext : ApplicationContext
         {
             Diagnostics.Write($"Could not open GitHub help page: {exception}");
             ShowFailure("Conversion failed. See Nahafuchu.log for details.");
+        }
+    }
+
+    private async Task CheckForUpdatesIfDueAsync(bool force = false)
+    {
+        if (!_settings.CheckForUpdates || _updatePromptOpen)
+            return;
+
+        var now = DateTimeOffset.UtcNow;
+        var due = force || _settings.UpdateFrequency == UpdateFrequency.EveryStartup || _settings.LastUpdateCheckUtc is null;
+        if (!due && _settings.LastUpdateCheckUtc is { } last)
+        {
+            due = _settings.UpdateFrequency switch
+            {
+                UpdateFrequency.Daily => now >= last.AddDays(1),
+                UpdateFrequency.Monthly => now >= last.AddMonths(1),
+                _ => now >= last.AddDays(7)
+            };
+        }
+
+        if (!due)
+            return;
+
+        try
+        {
+            var update = await UpdateService.FindUpdateAsync();
+            _settings.LastUpdateCheckUtc = now;
+            _settings.Save();
+            if (update is null || _dispatcher.IsDisposed || !_settings.CheckForUpdates)
+                return;
+
+            _updatePromptOpen = true;
+            var current = typeof(Program).Assembly.GetName().Version ?? new Version(1, 0);
+            var answer = MessageBox.Show(
+                _settings.IsHebrew
+                    ? $"נמצאה גרסה חדשה ({update.Version}). הגרסה הנוכחית היא {current.ToString(3)}. להוריד ולהתקין עכשיו?"
+                    : $"A new version ({update.Version}) is available. You have {current.ToString(3)}. Download and install it now?",
+                _settings.IsHebrew ? "עדכון לנהפוכו" : "Nahafuchu Update",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Information);
+
+            if (answer == DialogResult.Yes)
+            {
+                _trayIcon.BalloonTipTitle = _settings.IsHebrew ? "נהפוכו" : "Nahafuchu";
+                _trayIcon.BalloonTipText = _settings.IsHebrew ? "מוריד את העדכון..." : "Downloading the update...";
+                _trayIcon.ShowBalloonTip(2500);
+                var installer = await UpdateService.DownloadInstallerAsync(update);
+                Process.Start(new ProcessStartInfo(installer)
+                {
+                    Arguments = "/S /START",
+                    UseShellExecute = true
+                });
+                ExitThread();
+            }
+        }
+        catch (Exception exception)
+        {
+            Diagnostics.Write($"Update check failed: {exception}");
+        }
+        finally
+        {
+            _updatePromptOpen = false;
         }
     }
 
@@ -349,7 +460,12 @@ internal sealed class SettingsDialog : Form
     private readonly ComboBox _language = new();
     private readonly Label _shortcutLabel = new();
     private readonly CheckBox _startWithWindows = new();
+    private readonly CheckBox _checkForUpdates = new();
+    private readonly ComboBox _updateFrequency = new();
     private readonly bool _hebrew;
+    private bool _preferredStartWithWindows;
+    private bool _startupCheckRequired;
+    private bool _updatingStartupControl;
 
     public AppSettings UpdatedSettings { get; }
 
@@ -357,8 +473,9 @@ internal sealed class SettingsDialog : Form
     {
         UpdatedSettings = current.Clone();
         _hebrew = current.IsHebrew;
+        _preferredStartWithWindows = current.StartWithWindows;
         Text = _hebrew ? "הגדרות נהפוכו" : "Nahafuchu Settings";
-        ClientSize = new Size(430, 230);
+        ClientSize = new Size(460, 340);
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = false;
         MinimizeBox = false;
@@ -384,33 +501,79 @@ internal sealed class SettingsDialog : Form
         _shortcutLabel.Text = _hebrew ? "קיצור מקשים: F10" : "Keyboard shortcut: F10";
 
         _startWithWindows.AutoSize = true;
-        _startWithWindows.Checked = current.StartWithWindows;
+        _startWithWindows.Checked = _preferredStartWithWindows;
         _startWithWindows.Location = new Point(24, 128);
         _startWithWindows.Text = _hebrew ? "הפעל את נהפוכו עם הכניסה ל־Windows" : "Start Nahafuchu when I sign in to Windows";
+        _startWithWindows.CheckedChanged += (_, _) =>
+        {
+            if (!_updatingStartupControl && !_startupCheckRequired)
+                _preferredStartWithWindows = _startWithWindows.Checked;
+        };
+
+        _checkForUpdates.AutoSize = true;
+        _checkForUpdates.Checked = current.CheckForUpdates;
+        _checkForUpdates.Location = new Point(24, 165);
+        _checkForUpdates.Text = _hebrew ? "בדיקה אוטומטית של עדכונים" : "Check for updates automatically";
+        _updateFrequency.DropDownStyle = ComboBoxStyle.DropDownList;
+        _updateFrequency.Items.AddRange(_hebrew
+            ? ["יומי", "שבועי", "חודשי", "בכל כניסה ל־Windows"]
+            : ["Daily", "Weekly", "Monthly", "At every Windows sign-in"]);
+        _updateFrequency.SelectedIndex = (int)current.UpdateFrequency;
+        _updateFrequency.Location = new Point(44, 194);
+        _updateFrequency.Size = new Size(375, 28);
+        _updateFrequency.Enabled = _checkForUpdates.Checked;
+        _checkForUpdates.CheckedChanged += (_, _) =>
+        {
+            _updateFrequency.Enabled = _checkForUpdates.Checked;
+            RefreshStartupOption();
+        };
+        _updateFrequency.SelectedIndexChanged += (_, _) => RefreshStartupOption();
+        RefreshStartupOption();
 
         var save = new Button
         {
             Text = _hebrew ? "שמור" : "Save",
             DialogResult = DialogResult.OK,
-            Location = new Point(220, 170),
+            Location = new Point(250, 284),
             Size = new Size(86, 32)
         };
         save.Click += (_, _) =>
         {
             UpdatedSettings.Language = _language.SelectedIndex == 1 ? DisplayLanguage.Hebrew : DisplayLanguage.English;
-            UpdatedSettings.StartWithWindows = _startWithWindows.Checked;
+            UpdatedSettings.StartWithWindows = _preferredStartWithWindows;
+            UpdatedSettings.CheckForUpdates = _checkForUpdates.Checked;
+            UpdatedSettings.UpdateFrequency = (UpdateFrequency)Math.Max(0, _updateFrequency.SelectedIndex);
         };
         var cancel = new Button
         {
             Text = _hebrew ? "ביטול" : "Cancel",
             DialogResult = DialogResult.Cancel,
-            Location = new Point(313, 170),
+            Location = new Point(343, 284),
             Size = new Size(86, 32)
         };
 
-        Controls.AddRange([languageLabel, _language, _shortcutLabel, _startWithWindows, save, cancel]);
+        Controls.AddRange([languageLabel, _language, _shortcutLabel, _startWithWindows, _checkForUpdates, _updateFrequency, save, cancel]);
         AcceptButton = save;
         CancelButton = cancel;
+    }
+
+    private void RefreshStartupOption()
+    {
+        var required = _checkForUpdates.Checked && _updateFrequency.SelectedIndex == (int)UpdateFrequency.EveryStartup;
+        if (required != _startupCheckRequired)
+        {
+            _updatingStartupControl = true;
+            if (required)
+                _startWithWindows.Checked = true;
+            else
+                _startWithWindows.Checked = _preferredStartWithWindows;
+            _updatingStartupControl = false;
+            _startupCheckRequired = required;
+        }
+        _startWithWindows.Enabled = !required;
+        _startWithWindows.Text = required
+            ? (_hebrew ? "הפעל עם הכניסה ל־Windows (נדרש לבדיקה בכל הפעלה)" : "Start at Windows sign-in (required for startup checks)")
+            : (_hebrew ? "הפעל את נהפוכו עם הכניסה ל־Windows" : "Start Nahafuchu when I sign in to Windows");
     }
 }
 
@@ -419,9 +582,9 @@ internal sealed class AboutDialog : Form
     public AboutDialog(bool hebrew)
     {
         var name = hebrew ? "נהפוכו" : "Nahafuchu";
-        var version = typeof(Program).Assembly.GetName().Version?.ToString(3) ?? "1.1.0";
+        var version = typeof(Program).Assembly.GetName().Version?.ToString(3) ?? "1.1.4";
         Text = hebrew ? "אודות נהפוכו" : "About Nahafuchu";
-        ClientSize = new Size(460, 250);
+        ClientSize = new Size(460, 275);
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = false;
         MinimizeBox = false;
@@ -460,10 +623,18 @@ internal sealed class AboutDialog : Form
             Size = new Size(410, 22),
             TextAlign = ContentAlignment.MiddleCenter
         };
+        var copyright = new Label
+        {
+            Text = hebrew ? "© Oby. כל הזכויות שמורות." : "© Oby. All rights reserved.",
+            Location = new Point(25, 187),
+            Size = new Size(410, 22),
+            TextAlign = ContentAlignment.MiddleCenter,
+            ForeColor = Color.FromArgb(100, 100, 100)
+        };
         var github = new Button
         {
             Text = hebrew ? "פרויקט ב־GitHub" : "Nahafuchu on GitHub",
-            Location = new Point(147, 194),
+            Location = new Point(115, 222),
             Size = new Size(150, 32)
         };
         github.Click += (_, _) => Process.Start(new ProcessStartInfo("https://github.com/oby91/Nahafuchu") { UseShellExecute = true });
@@ -471,10 +642,10 @@ internal sealed class AboutDialog : Form
         {
             Text = hebrew ? "סגור" : "Close",
             DialogResult = DialogResult.OK,
-            Location = new Point(310, 194),
+            Location = new Point(275, 222),
             Size = new Size(90, 32)
         };
-        Controls.AddRange([logo, heading, description, versionLabel, github, close]);
+        Controls.AddRange([logo, heading, description, versionLabel, copyright, github, close]);
         AcceptButton = close;
         CancelButton = close;
     }
@@ -572,16 +743,18 @@ internal sealed class FocusSnapshot
 
     public bool IsEditable { get; }
     public bool HasSelection { get; }
+    public bool RequiresSelectionProbe { get; }
     public string Description { get; }
     public IntPtr ForegroundWindow => _foregroundWindow;
 
-    private FocusSnapshot(IntPtr foregroundWindow, int processId, string className, bool isEditable, bool hasSelection, string description)
+    private FocusSnapshot(IntPtr foregroundWindow, int processId, string className, bool isEditable, bool hasSelection, bool requiresSelectionProbe, string description)
     {
         _foregroundWindow = foregroundWindow;
         _processId = processId;
         _className = className;
         IsEditable = isEditable;
         HasSelection = hasSelection;
+        RequiresSelectionProbe = requiresSelectionProbe;
         Description = description;
     }
 
@@ -591,15 +764,19 @@ internal sealed class FocusSnapshot
         if (element is null)
             return null;
 
-        var isEditable = IsEditableElement(element);
-        var hasSelection = HasTextSelection(element);
+        var editor = FindEditableElement(element);
+        var hasSelection = HasTextSelection(editor ?? element);
+        var requiresSelectionProbe = editor is not null
+            && !editor.TryGetCurrentPattern(TextPattern.Pattern, out _);
+        var description = DescribeFocusPath(element, editor);
         return new FocusSnapshot(
             NativeMethods.GetForegroundWindow(),
             element.Current.ProcessId,
             element.Current.ClassName,
-            isEditable,
+            editor is not null,
             hasSelection,
-            $"{element.Current.ControlType.ProgrammaticName}, class={element.Current.ClassName}, process={element.Current.ProcessId}");
+            requiresSelectionProbe,
+            description);
     }
 
     public bool IsStillActive()
@@ -611,20 +788,22 @@ internal sealed class FocusSnapshot
         return element is not null
             && element.Current.ProcessId == _processId
             && element.Current.ClassName == _className
-            && IsEditableElement(element);
+            && FindEditableElement(element) is not null;
     }
 
     public string? TryGetSelectedText()
     {
-        var element = AutomationElement.FocusedElement;
-        if (element is null
+        var focused = AutomationElement.FocusedElement;
+        if (focused is null
             || NativeMethods.GetForegroundWindow() != _foregroundWindow
-            || element.Current.ProcessId != _processId
-            || !IsEditableElement(element)
-            || !element.TryGetCurrentPattern(TextPattern.Pattern, out var textObject))
+            || focused.Current.ProcessId != _processId)
         {
             return null;
         }
+
+        var element = FindEditableElement(focused);
+        if (element is null || !element.TryGetCurrentPattern(TextPattern.Pattern, out var textObject))
+            return null;
 
         var selected = ((TextPattern)textObject).GetSelection()
             .Select(range => range.GetText(-1))
@@ -636,17 +815,23 @@ internal sealed class FocusSnapshot
 
     public string? TryGetEditorText()
     {
-        var element = AutomationElement.FocusedElement;
-        if (element is null
+        var focused = AutomationElement.FocusedElement;
+        if (focused is null
             || NativeMethods.GetForegroundWindow() != _foregroundWindow
-            || element.Current.ProcessId != _processId
-            || !IsEditableElement(element))
+            || focused.Current.ProcessId != _processId)
         {
             return null;
         }
 
-        if (element.TryGetCurrentPattern(ValuePattern.Pattern, out var valueObject))
+        var element = FindEditableElement(focused);
+        if (element is null)
+            return null;
+
+        if (element.TryGetCurrentPattern(ValuePattern.Pattern, out var valueObject)
+            && !((ValuePattern)valueObject).Current.IsReadOnly)
+        {
             return ((ValuePattern)valueObject).Current.Value;
+        }
 
         if (element.TryGetCurrentPattern(TextPattern.Pattern, out var textObject))
             return ((TextPattern)textObject).DocumentRange.GetText(-1);
@@ -657,14 +842,114 @@ internal sealed class FocusSnapshot
     private static bool IsEditableElement(AutomationElement element)
     {
         if (element.TryGetCurrentPattern(ValuePattern.Pattern, out var valueObject))
-            return !((ValuePattern)valueObject).Current.IsReadOnly;
+        {
+            var valuePattern = (ValuePattern)valueObject;
+            if (!valuePattern.Current.IsReadOnly && element.Current.IsEnabled)
+                return true;
+        }
 
-        if (element.TryGetCurrentPattern(TextPattern.Pattern, out _))
-            return element.Current.IsKeyboardFocusable && element.Current.IsEnabled;
+        if (element.TryGetCurrentPattern(TextPattern.Pattern, out _)
+            && element.Current.IsKeyboardFocusable
+            && element.Current.IsEnabled)
+        {
+            return true;
+        }
 
         return element.Current.ControlType == ControlType.Edit
             && element.Current.IsKeyboardFocusable
             && element.Current.IsEnabled;
+    }
+
+    private static AutomationElement? FindEditableElement(AutomationElement focusedElement)
+    {
+        return FindEditableElement(focusedElement, TreeWalker.ControlViewWalker)
+            ?? FindEditableElement(focusedElement, TreeWalker.RawViewWalker)
+            ?? FindWhatsAppEditor(focusedElement);
+    }
+
+    private static AutomationElement? FindEditableElement(AutomationElement focusedElement, TreeWalker walker)
+    {
+        var processId = focusedElement.Current.ProcessId;
+        AutomationElement? current = focusedElement;
+
+        for (var depth = 0; current is not null && depth <= 8; depth++)
+        {
+            if (IsEditableElement(current))
+                return current;
+
+            var parent = walker.GetParent(current);
+            if (parent is null || parent.Current.ProcessId != processId)
+                break;
+
+            current = parent;
+        }
+
+        return null;
+    }
+
+    private static AutomationElement? FindWhatsAppEditor(AutomationElement focusedElement)
+    {
+        try
+        {
+            var window = NativeMethods.GetForegroundWindow();
+            NativeMethods.GetWindowThreadProcessId(window, out var windowProcessId);
+            using var process = Process.GetProcessById((int)windowProcessId);
+            var windowTitle = new StringBuilder(256);
+            NativeMethods.GetWindowText(window, windowTitle, windowTitle.Capacity);
+            if (!process.ProcessName.StartsWith("WhatsApp", StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(windowTitle.ToString(), "WhatsApp", StringComparison.OrdinalIgnoreCase))
+                return null;
+
+            var processId = focusedElement.Current.ProcessId;
+            AutomationElement? current = focusedElement;
+            for (var depth = 0; current is not null && depth <= 8; depth++)
+            {
+                if (current.Current.ProcessId != processId)
+                    break;
+
+                var className = current.Current.ClassName;
+                if (current.Current.IsEnabled
+                    && (className.Contains("EditorClass", StringComparison.OrdinalIgnoreCase)
+                        || current.Current.ControlType == ControlType.Edit
+                        || (current.Current.ControlType == ControlType.Pane
+                            && string.Equals(className, "Microsoft.UI.Content.DesktopChildSiteBridge", StringComparison.Ordinal))))
+                {
+                    Diagnostics.Write($"WhatsApp editor fallback accepted: class={className}, control={current.Current.ControlType.ProgrammaticName}.");
+                    return current;
+                }
+
+                current = TreeWalker.RawViewWalker.GetParent(current);
+            }
+        }
+        catch (Exception exception)
+        {
+            Diagnostics.Write($"WhatsApp editor fallback unavailable: {exception.GetType().Name}.");
+        }
+
+        return null;
+    }
+
+    private static string DescribeFocusPath(AutomationElement focusedElement, AutomationElement? editor)
+    {
+        var processId = focusedElement.Current.ProcessId;
+        var details = new List<string>();
+        var current = focusedElement;
+        for (var depth = 0; current is not null && depth <= 8; depth++)
+        {
+            if (current.Current.ProcessId != processId)
+                break;
+
+            var hasValue = current.TryGetCurrentPattern(ValuePattern.Pattern, out var valueObject);
+            var valueReadOnly = hasValue && ((ValuePattern)valueObject).Current.IsReadOnly;
+            var hasText = current.TryGetCurrentPattern(TextPattern.Pattern, out _);
+            details.Add($"{current.Current.ControlType.ProgrammaticName}/{current.Current.ClassName}, focusable={current.Current.IsKeyboardFocusable}, enabled={current.Current.IsEnabled}, value={hasValue}:{valueReadOnly}, text={hasText}");
+            if (editor is not null && ReferenceEquals(current, editor))
+                break;
+
+            current = TreeWalker.RawViewWalker.GetParent(current);
+        }
+
+        return $"process={processId}; focus path=[{string.Join(" > ", details)}]";
     }
 
     private static bool HasTextSelection(AutomationElement element)
@@ -679,12 +964,16 @@ internal sealed class FocusSnapshot
 
 internal static class Diagnostics
 {
-    private static readonly string LogPath = Path.Combine(AppContext.BaseDirectory, "Nahafuchu.log");
+    private static readonly string LogPath = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        "Nahafuchu",
+        "Nahafuchu.log");
 
     public static void Write(string message)
     {
         try
         {
+            Directory.CreateDirectory(Path.GetDirectoryName(LogPath)!);
             File.AppendAllText(LogPath, $"{DateTimeOffset.Now:O} {message}{Environment.NewLine}");
         }
         catch
@@ -695,7 +984,7 @@ internal static class Diagnostics
 
 internal static class ClipboardExchange
 {
-    public static async Task<string?> CopyFreshTextAsync(FocusSnapshot focus)
+    public static async Task<string?> CopyFreshTextAsync(FocusSnapshot focus, int maxAttempts = 50, bool reportTimeout = true)
     {
         var marker = $"Nahafuchu:{Guid.NewGuid():N}";
         Clipboard.SetText(marker);
@@ -703,7 +992,7 @@ internal static class ClipboardExchange
 
         NativeInput.PressChord(Keys.ControlKey, Keys.C);
 
-        for (var attempt = 0; attempt < 50; attempt++)
+        for (var attempt = 0; attempt < maxAttempts; attempt++)
         {
             await Task.Delay(20);
 
@@ -723,7 +1012,8 @@ internal static class ClipboardExchange
             return text == marker ? null : text;
         }
 
-        Diagnostics.Write("Clipboard sequence number did not change after synthetic Ctrl+C.");
+        if (reportTimeout)
+            Diagnostics.Write("Clipboard sequence number did not change after synthetic Ctrl+C.");
         return null;
     }
 
@@ -812,17 +1102,22 @@ internal static class KeyboardLayoutConverter
 
     public static string Convert(string input)
     {
-        var hebrewCount = input.Count(IsHebrewLetter);
-        var latinCount = input.Count(IsLatinLetter);
-        var map = hebrewCount > latinCount ? HebrewToEnglish : EnglishToHebrew;
-
         var output = new StringBuilder(input.Length);
         foreach (var character in input)
         {
             var lookup = char.IsAsciiLetterUpper(character)
                 ? char.ToLowerInvariant(character)
                 : character;
-            output.Append(map.TryGetValue(lookup, out var converted) ? converted : character);
+            var map = IsHebrewLetter(character)
+                ? HebrewToEnglish
+                : IsLatinLetter(character)
+                    ? EnglishToHebrew
+                    : IsKeyboardPunctuation(character)
+                        ? GetPunctuationMap(input, output.Length)
+                        : null;
+            output.Append(map is not null && map.TryGetValue(lookup, out var converted)
+                ? converted
+                : character);
         }
 
         return output.ToString();
@@ -837,6 +1132,31 @@ internal static class KeyboardLayoutConverter
 
     private static bool IsHebrewLetter(char value) => value is >= '\u05D0' and <= '\u05EA';
     private static bool IsLatinLetter(char value) => value is >= 'A' and <= 'Z' or >= 'a' and <= 'z';
+
+    private static bool IsKeyboardPunctuation(char value) =>
+        EnglishToHebrew.ContainsKey(value) || HebrewToEnglish.ContainsKey(value);
+
+    private static IReadOnlyDictionary<char, char> GetPunctuationMap(string input, int index)
+    {
+        for (var distance = 1; distance < input.Length; distance++)
+        {
+            var before = index - distance;
+            if (before >= 0)
+            {
+                if (IsHebrewLetter(input[before])) return HebrewToEnglish;
+                if (IsLatinLetter(input[before])) return EnglishToHebrew;
+            }
+
+            var after = index + distance;
+            if (after < input.Length)
+            {
+                if (IsHebrewLetter(input[after])) return HebrewToEnglish;
+                if (IsLatinLetter(input[after])) return EnglishToHebrew;
+            }
+        }
+
+        return EnglishToHebrew;
+    }
 }
 
 internal static class InputLanguageSwitcher
@@ -995,6 +1315,9 @@ internal static class NativeMethods
 
     [DllImport("user32.dll")]
     internal static extern IntPtr GetForegroundWindow();
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    internal static extern int GetWindowText(IntPtr window, StringBuilder text, int maxCount);
 
     [DllImport("user32.dll")]
     internal static extern uint GetClipboardSequenceNumber();

@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Text.Json.Nodes;
 using System.Windows.Forms;
 
 namespace NahafuchuSetup;
@@ -18,7 +19,9 @@ internal static class Program
         {
             try
             {
-                SetupWizard.InstallSilently();
+                var launchAfterInstall = args.Any(argument => argument.Equals("/START", StringComparison.OrdinalIgnoreCase)
+                    || argument.Equals("--start", StringComparison.OrdinalIgnoreCase));
+                SetupWizard.InstallSilently(launchAfterInstall);
                 return 0;
             }
             catch (Exception exception)
@@ -37,7 +40,7 @@ internal static class Program
 internal sealed class SetupWizard : Form
 {
     private const string AppName = "Nahafuchu";
-    private const string AppVersion = "1.1.0";
+    private const string AppVersion = "1.1.4";
     private const string PayloadResource = "NahafuchuSetup.Payload.exe";
     private const string UninstallerResource = "NahafuchuSetup.Uninstall.ps1";
 
@@ -53,11 +56,16 @@ internal sealed class SetupWizard : Form
         AppName);
     private bool _createDesktopShortcut;
     private CheckBox? _desktopShortcut;
+    private CheckBox? _checkForUpdates;
+    private ComboBox? _updateFrequency;
     private CheckBox? _launchAfterInstall;
     private int _page;
+    private bool _installCheckForUpdates;
+    private int _installUpdateFrequency = 1;
 
     public SetupWizard()
     {
+        (_installCheckForUpdates, _installUpdateFrequency) = ReadUpdatePreference();
         Text = "Nahafuchu Setup";
         ClientSize = new Size(640, 420);
         FormBorderStyle = FormBorderStyle.FixedDialog;
@@ -136,6 +144,8 @@ internal sealed class SetupWizard : Form
     {
         _content.Controls.Clear();
         _desktopShortcut = null;
+        _checkForUpdates = null;
+        _updateFrequency = null;
         _launchAfterInstall = null;
 
         switch (_page)
@@ -148,7 +158,7 @@ internal sealed class SetupWizard : Form
             case 1:
                 _heading.Text = "Choose Install Location";
                 _subheading.Text = "Select the folder where Nahafuchu should be installed.";
-                AddBody("Setup will install Nahafuchu for your Windows user. No administrator rights are needed.");
+                AddBody("Setup will install Nahafuchu for your Windows user. No administrator rights are needed.", 12, 54);
                 AddDestinationControls();
                 break;
             case 2:
@@ -193,12 +203,15 @@ internal sealed class SetupWizard : Form
     }
 
     private void AddBody(string text)
+        => AddBody(text, 28, 150);
+
+    private void AddBody(string text, int top, int height)
     {
         var body = new Label
         {
             Font = new Font("Segoe UI", 10),
-            Location = new Point(30, 28),
-            Size = new Size(548, 150),
+            Location = new Point(30, top),
+            Size = new Size(548, height),
             Text = text
         };
         _content.Controls.Add(body);
@@ -248,7 +261,30 @@ internal sealed class SetupWizard : Form
             Text = "Create a desktop shortcut"
         };
         _desktopShortcut.CheckedChanged += (_, _) => _createDesktopShortcut = _desktopShortcut.Checked;
-        _content.Controls.AddRange([label, path, browse, _desktopShortcut]);
+        _checkForUpdates = new CheckBox
+        {
+            AutoSize = true,
+            Checked = _installCheckForUpdates,
+            Location = new Point(30, 192),
+            Text = "Check for updates automatically"
+        };
+        _checkForUpdates.CheckedChanged += (_, _) =>
+        {
+            _installCheckForUpdates = _checkForUpdates.Checked;
+            if (_updateFrequency is not null)
+                _updateFrequency.Enabled = _installCheckForUpdates;
+        };
+        _updateFrequency = new ComboBox
+        {
+            DropDownStyle = ComboBoxStyle.DropDownList,
+            Enabled = _installCheckForUpdates,
+            Location = new Point(50, 218),
+            Size = new Size(360, 27)
+        };
+        _updateFrequency.Items.AddRange(["Daily", "Weekly", "Monthly", "At every Windows sign-in"]);
+        _updateFrequency.SelectedIndex = _installUpdateFrequency;
+        _updateFrequency.SelectedIndexChanged += (_, _) => _installUpdateFrequency = _updateFrequency.SelectedIndex;
+        _content.Controls.AddRange([label, path, browse, _desktopShortcut, _checkForUpdates, _updateFrequency]);
     }
 
     private void AddInstallingControls()
@@ -323,6 +359,7 @@ internal sealed class SetupWizard : Form
                 Directory.CreateDirectory(_destination);
                 ExtractResource(PayloadResource, executable);
                 ExtractResource(UninstallerResource, Path.Combine(_destination, "Uninstall.ps1"));
+                SaveUpdatePreference(_installCheckForUpdates, _installUpdateFrequency);
             });
 
             CreateShortcut(
@@ -378,7 +415,7 @@ internal sealed class SetupWizard : Form
         }
     }
 
-    internal static void InstallSilently()
+    internal static void InstallSilently(bool launchAfterInstall)
     {
         var destination = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
@@ -395,6 +432,65 @@ internal sealed class SetupWizard : Form
             executable,
             destination);
         RegisterUninstaller(destination, executable);
+        if (launchAfterInstall)
+        {
+            Process.Start(new ProcessStartInfo(executable)
+            {
+                UseShellExecute = true,
+                WorkingDirectory = destination
+            });
+        }
+    }
+
+    private static void SaveUpdatePreference(bool enabled, int frequency)
+    {
+        var settingsPath = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+            "Nahafuchu",
+            "settings.json");
+        Directory.CreateDirectory(Path.GetDirectoryName(settingsPath)!);
+        var settings = File.Exists(settingsPath)
+            ? JsonNode.Parse(File.ReadAllText(settingsPath)) as JsonObject ?? new JsonObject()
+            : new JsonObject();
+
+        if (enabled)
+        {
+            settings["CheckForUpdates"] = true;
+            settings["UpdateFrequency"] = Math.Clamp(frequency, 0, 3);
+            settings["LastUpdateCheckUtc"] = null;
+        }
+        else
+        {
+            if (!settings.ContainsKey("CheckForUpdates"))
+                settings["CheckForUpdates"] = false;
+            if (!settings.ContainsKey("UpdateFrequency"))
+                settings["UpdateFrequency"] = 1;
+        }
+
+        File.WriteAllText(settingsPath, settings.ToJsonString(new System.Text.Json.JsonSerializerOptions { WriteIndented = true }));
+    }
+
+    private static (bool Enabled, int Frequency) ReadUpdatePreference()
+    {
+        try
+        {
+            var settingsPath = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                "Nahafuchu",
+                "settings.json");
+            if (File.Exists(settingsPath)
+                && JsonNode.Parse(File.ReadAllText(settingsPath)) is JsonObject settings)
+            {
+                var enabled = settings["CheckForUpdates"]?.GetValue<bool>() ?? false;
+                var frequency = settings["UpdateFrequency"]?.GetValue<int>() ?? 1;
+                return (enabled, Math.Clamp(frequency, 0, 3));
+            }
+        }
+        catch
+        {
+        }
+
+        return (false, 1);
     }
 
     private static void ExtractResource(string resourceName, string destination)
@@ -442,7 +538,7 @@ internal sealed class SetupWizard : Form
             writable: true) ?? throw new IOException("Could not register Nahafuchu in Windows Apps and Features.");
         key.SetValue("DisplayName", AppName, RegistryValueKind.String);
         key.SetValue("DisplayVersion", AppVersion, RegistryValueKind.String);
-        key.SetValue("Publisher", AppName, RegistryValueKind.String);
+        key.SetValue("Publisher", "Oby", RegistryValueKind.String);
         key.SetValue("InstallLocation", destination, RegistryValueKind.String);
         key.SetValue("DisplayIcon", executable, RegistryValueKind.String);
         key.SetValue(
