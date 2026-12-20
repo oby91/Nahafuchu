@@ -8,7 +8,7 @@
     <AssemblyName>Nahafuchu-Setup</AssemblyName>
     <RootNamespace>NahafuchuSetup</RootNamespace>
     <ApplicationIcon>..\Assets\Nahafuchu.ico</ApplicationIcon>
-    <Version>1.1.4</Version>
+    <Version>1.1.6</Version>
     <Product>Nahafuchu Setup</Product>
   </PropertyGroup>
   <ItemGroup>
@@ -16,4 +16,3 @@
     <EmbeddedResource Include="..\Packaging\Uninstall.ps1" LogicalName="NahafuchuSetup.Uninstall.ps1" />
   </ItemGroup>
 </Project>
-

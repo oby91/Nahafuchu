@@ -171,7 +171,7 @@ internal sealed class LayoutFixContext : ApplicationContext
     {
         try
         {
-            var focus = FocusSnapshot.TryCapture();
+            var focus = await FocusSnapshot.TryCaptureAsync();
             if (focus is null)
             {
                 Diagnostics.Write("F10 ignored: Windows did not return a focused element.");
@@ -189,7 +189,16 @@ internal sealed class LayoutFixContext : ApplicationContext
             Diagnostics.Write($"F10 accepted: {focus.Description}; selection={focus.HasSelection}.");
 
             string? sourceText = null;
-            if (!focus.HasSelection && focus.RequiresSelectionProbe)
+            if (focus.HasSelection)
+            {
+                // Rich text editors can expose a selected mixed-direction range in visual order
+                // through UI Automation. Prefer the editor's normal copy representation, which
+                // preserves the logical character order used by the clipboard and paste.
+                sourceText = await ClipboardExchange.CopyFreshTextAsync(focus, reportTimeout: false);
+                if (!string.IsNullOrEmpty(sourceText))
+                    Diagnostics.Write("Read existing selection through guarded clipboard copy.");
+            }
+            else if (focus.RequiresSelectionProbe)
             {
                 sourceText = await ClipboardExchange.CopyFreshTextAsync(focus, maxAttempts: 15, reportTimeout: false);
                 if (!string.IsNullOrEmpty(sourceText))
@@ -582,7 +591,7 @@ internal sealed class AboutDialog : Form
     public AboutDialog(bool hebrew)
     {
         var name = hebrew ? "נהפוכו" : "Nahafuchu";
-        var version = typeof(Program).Assembly.GetName().Version?.ToString(3) ?? "1.1.4";
+        var version = typeof(Program).Assembly.GetName().Version?.ToString(3) ?? "1.1.6";
         Text = hebrew ? "אודות נהפוכו" : "About Nahafuchu";
         ClientSize = new Size(460, 275);
         FormBorderStyle = FormBorderStyle.FixedDialog;
@@ -758,25 +767,66 @@ internal sealed class FocusSnapshot
         Description = description;
     }
 
-    public static FocusSnapshot? TryCapture()
+    public static async Task<FocusSnapshot?> TryCaptureAsync()
     {
-        var element = AutomationElement.FocusedElement;
-        if (element is null)
+        const int maxAttempts = 8;
+        const int retryDelayMilliseconds = 50;
+        var foregroundWindow = NativeMethods.GetForegroundWindow();
+        if (foregroundWindow == IntPtr.Zero)
             return null;
 
-        var editor = FindEditableElement(element);
-        var hasSelection = HasTextSelection(editor ?? element);
-        var requiresSelectionProbe = editor is not null
-            && !editor.TryGetCurrentPattern(TextPattern.Pattern, out _);
-        var description = DescribeFocusPath(element, editor);
-        return new FocusSnapshot(
-            NativeMethods.GetForegroundWindow(),
-            element.Current.ProcessId,
-            element.Current.ClassName,
-            editor is not null,
-            hasSelection,
-            requiresSelectionProbe,
-            description);
+        FocusSnapshot? lastSnapshot = null;
+        string? lastExceptionType = null;
+        for (var attempt = 0; attempt < maxAttempts; attempt++)
+        {
+            if (NativeMethods.GetForegroundWindow() != foregroundWindow)
+            {
+                Diagnostics.Write("F10 focus detection stopped because the foreground window changed.");
+                return null;
+            }
+
+            try
+            {
+                var element = AutomationElement.FocusedElement;
+                if (element is not null)
+                {
+                    var editor = FindEditableElement(element);
+                    var hasSelection = HasTextSelection(editor ?? element);
+                    var requiresSelectionProbe = editor is not null
+                        && !editor.TryGetCurrentPattern(TextPattern.Pattern, out _);
+                    var description = DescribeFocusPath(element, editor);
+                    lastSnapshot = new FocusSnapshot(
+                        foregroundWindow,
+                        element.Current.ProcessId,
+                        element.Current.ClassName,
+                        editor is not null,
+                        hasSelection,
+                        requiresSelectionProbe,
+                        description);
+
+                    if (lastSnapshot.IsEditable)
+                    {
+                        if (attempt > 0)
+                            Diagnostics.Write($"Focused editor became available after {attempt + 1} focus checks.");
+                        return lastSnapshot;
+                    }
+                }
+            }
+            catch (Exception exception) when (exception is ElementNotAvailableException or COMException)
+            {
+                lastExceptionType = exception.GetType().Name;
+            }
+
+            if (attempt < maxAttempts - 1)
+                await Task.Delay(retryDelayMilliseconds);
+        }
+
+        if (lastSnapshot is null)
+            Diagnostics.Write($"F10 focus detection found no focused element after {maxAttempts} checks{(lastExceptionType is null ? "." : $" ({lastExceptionType}).")}");
+        else
+            Diagnostics.Write($"F10 focus detection found no editable field after {maxAttempts} checks ({lastSnapshot.Description}).");
+
+        return lastSnapshot;
     }
 
     public bool IsStillActive()
@@ -1347,4 +1397,3 @@ internal static class NativeMethods
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     internal static extern int ToUnicodeEx(uint virtualKey, uint scanCode, byte[] keyboardState, StringBuilder buffer, int bufferSize, uint flags, IntPtr keyboardLayout);
 }
-

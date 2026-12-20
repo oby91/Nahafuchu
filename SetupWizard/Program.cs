@@ -40,7 +40,7 @@ internal static class Program
 internal sealed class SetupWizard : Form
 {
     private const string AppName = "Nahafuchu";
-    private const string AppVersion = "1.1.4";
+    private const string AppVersion = "1.1.6";
     private const string PayloadResource = "NahafuchuSetup.Payload.exe";
     private const string UninstallerResource = "NahafuchuSetup.Uninstall.ps1";
 
@@ -578,4 +578,3 @@ internal sealed class SetupWizard : Form
         }
     }
 }
-

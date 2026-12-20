@@ -4,8 +4,8 @@ $projectRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $distRoot = Join-Path $projectRoot 'dist'
 $portableRoot = Join-Path $distRoot 'portable'
 $setupOutput = Join-Path $distRoot 'setup-wizard'
-$portableZip = Join-Path $distRoot 'Nahafuchu-Portable-1.1.4.zip'
-$setupExe = Join-Path $distRoot 'Nahafuchu-Setup-1.1.4.exe'
+$portableZip = Join-Path $distRoot 'Nahafuchu-Portable-1.1.6.zip'
+$setupExe = Join-Path $distRoot 'Nahafuchu-Setup-1.1.6.exe'
 $projectFile = Join-Path $projectRoot 'LayoutFix.csproj'
 $setupProject = Join-Path $projectRoot 'SetupWizard\NahafuchuSetup.csproj'
 $readme = Join-Path $projectRoot 'README.md'
@@ -32,4 +32,3 @@ Copy-Item -LiteralPath (Join-Path $setupOutput 'Nahafuchu-Setup.exe') -Destinati
 if (-not (Test-Path -LiteralPath $setupExe)) { throw "The setup wizard executable was not created at $setupExe." }
 
 Get-Item -LiteralPath $setupExe,$portableZip | Select-Object Name,Length,FullName
-
